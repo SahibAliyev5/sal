@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <new>
 #include <utility>
-
+#include <cassert>
 
 namespace sal{
 
@@ -25,7 +25,7 @@ public:
         try{
             while(size_ < capacity_){
                 new (data_ + size_) T();
-                size_++;
+                ++size_;
             }
         }
         catch(...){
@@ -45,7 +45,7 @@ public:
         try{
             while(size_ < other.size_){
                 new (data_ + size_) T(other[size_]);
-                size_++;
+                ++size_;
             }
         }
         catch(...){
@@ -84,7 +84,6 @@ public:
         std::swap(capacity_, other.capacity_);
     }
 
-
     T const& operator[](std::size_t const index) const {
         return data_[index];
     }
@@ -102,6 +101,58 @@ public:
         return size_ == 0;
     }
 
+    // Reserve at least new_capacity number of elements
+    void reserve(std::size_t new_capacity){
+        if(new_capacity <= capacity_){
+            return;
+        }
+        T* new_data = static_cast<T*>(::operator new(new_capacity * sizeof(T)));
+        std::size_t i = 0;
+        try{
+            for(i = 0; i < size_; ++i){
+                new (new_data + i) T(std::move_if_noexcept(data_[i]));
+            }
+        }
+        catch(...){
+            while(i){
+                --i;
+                new_data[i].~T();
+            }
+            ::operator delete(new_data);
+            throw;
+        }
+        
+        while(i){
+            --i;
+            data_[i].~T();
+        }
+        ::operator delete(data_);
+
+        data_ = new_data;
+        capacity_ = new_capacity;
+    }
+
+    void push_back(T const& element){
+        push_back_imp(element);
+    }
+
+    void push_back(T&& element) {
+        push_back_imp(std::move(element));
+    }
+
+    void pop_back(){
+        assert(!empty());
+        --size_;
+        data_[size_].~T();
+    }
+
+    void clear() noexcept {
+        while(size_){
+            --size_;
+            data_[size_].~T();
+        }
+    }
+
 private:
     T* data_ = nullptr;
     std::size_t size_ = 0;
@@ -116,6 +167,45 @@ private:
         size_ = 0;
         capacity_ = 0;
         data_ = nullptr;
+    }
+
+    template<typename U>
+    void push_back_imp(U&& element){
+        if(size_ == capacity_){
+            // reserve(capacity_ == 0 ? 1: capacity_ * 2);
+            std::size_t new_capacity = (capacity_ == 0 ? 1: capacity_ * 2);
+            T* new_data = static_cast<T*>(::operator new(new_capacity * sizeof(T)));
+            std::size_t i = 0;
+            bool push_success = false;
+            try{
+                new (new_data + size_) T(std::forward<U>(element));
+                push_success = true;
+                for(i = 0; i < size_; ++i){
+                    new (new_data + i) T(std::move_if_noexcept(data_[i]));
+                }
+            }
+            catch(...){
+                if(push_success){
+                    new_data[size_].~T();
+                }
+                while(i){
+                    --i;
+                    new_data[i].~T();
+                }
+                ::operator delete(new_data);
+                throw;
+            }
+            for(std::size_t i = 0; i < size_; ++i){
+                data_[i].~T();
+            }
+            ::operator delete(data_);
+            data_ = new_data;
+            capacity_ = new_capacity;
+        }
+        else{
+            new (data_ + size_) T(std::forward<U>(element));
+        }
+        ++size_;
     }
 };
 

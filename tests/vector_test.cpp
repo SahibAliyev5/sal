@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstddef>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -378,6 +379,442 @@ void test_exception_safety() {
     Tracked::reset();
 }
 
+struct NoDefault {
+    static inline int alive = 0;
+    int value;
+
+    NoDefault() = delete;
+    explicit NoDefault(int v) : value(v) { ++alive; }
+    NoDefault(NoDefault const& o) : value(o.value) { ++alive; }
+    NoDefault(NoDefault&& o) noexcept : value(o.value) { ++alive; }
+    NoDefault& operator=(NoDefault const&) = default;
+    NoDefault& operator=(NoDefault&&) noexcept = default;
+    ~NoDefault() { --alive; assert(alive >= 0); }
+};
+
+struct Pair {
+    int a;
+    int b;
+};
+
+struct MoveOnly {
+    static inline int alive = 0;
+    int value;
+
+    MoveOnly() = delete;
+    explicit MoveOnly(int v) : value(v) { ++alive; }
+    MoveOnly(MoveOnly const&) = delete;
+    MoveOnly& operator=(MoveOnly const&) = delete;
+    MoveOnly(MoveOnly&& o) noexcept : value(o.value) { o.value = -1; ++alive; }
+    MoveOnly& operator=(MoveOnly&& o) noexcept { value = o.value; o.value = -1; return *this; }
+    ~MoveOnly() { --alive; assert(alive >= 0); }
+};
+
+struct CopyOnly {
+    static inline int alive = 0;
+    int value;
+
+    CopyOnly() = delete;
+    explicit CopyOnly(int v) : value(v) { ++alive; }
+    CopyOnly(CopyOnly const& o) : value(o.value) { ++alive; }
+    CopyOnly& operator=(CopyOnly const&) = default;
+    CopyOnly(CopyOnly&&) = delete;
+    CopyOnly& operator=(CopyOnly&&) = delete;
+    ~CopyOnly() { --alive; assert(alive >= 0); }
+};
+
+struct Counted {
+    static inline int copies = 0;
+    static inline int moves = 0;
+    int value = 0;
+
+    static void reset() { copies = 0; moves = 0; }
+    explicit Counted(int v = 0) : value(v) {}
+    Counted(Counted const& o) : value(o.value) { ++copies; }
+    Counted(Counted&& o) noexcept : value(o.value) { ++moves; }
+    Counted& operator=(Counted const&) = default;
+    Counted& operator=(Counted&&) noexcept = default;
+};
+
+struct ThrowingMove {
+    static constexpr unsigned kAlive = 0x23456789u;
+    static constexpr unsigned kDead  = 0xDEADDEADu;
+
+    static inline int alive = 0;
+    static inline int copies = 0;
+    static inline int moves = 0;
+    static inline int throw_after = -1;
+
+    unsigned state = kAlive;
+    int value = 0;
+
+    static void reset() {
+        copies = 0;
+        moves = 0;
+        throw_after = -1;
+    }
+
+    static void tick() {
+        if (throw_after == 0) {
+            throw_after = -1;
+            throw std::runtime_error("ThrowingMove");
+        }
+        if (throw_after > 0) {
+            --throw_after;
+        }
+    }
+
+    explicit ThrowingMove(int v) : value(v) { ++alive; }
+
+    ThrowingMove(ThrowingMove const& o) {
+        assert(o.state == kAlive);
+        tick();
+        state = kAlive;
+        value = o.value;
+        ++copies;
+        ++alive;
+    }
+
+    ThrowingMove(ThrowingMove&& o) {
+        assert(o.state == kAlive);
+        tick();
+        state = kAlive;
+        value = o.value;
+        o.value = -1;
+        ++moves;
+        ++alive;
+    }
+
+    ~ThrowingMove() {
+        assert(state == kAlive);
+        state = kDead;
+        --alive;
+        assert(alive >= 0);
+    }
+};
+
+struct ThrowingMoveOnly {
+    static constexpr unsigned kAlive = 0x3456789Au;
+    static constexpr unsigned kDead  = 0xDEADDEADu;
+
+    static inline int alive = 0;
+    static inline int throw_after = -1;
+
+    unsigned state = kAlive;
+    int value = 0;
+
+    static void tick() {
+        if (throw_after == 0) {
+            throw_after = -1;
+            throw std::runtime_error("ThrowingMoveOnly");
+        }
+        if (throw_after > 0) {
+            --throw_after;
+        }
+    }
+
+    explicit ThrowingMoveOnly(int v) : value(v) { ++alive; }
+    ThrowingMoveOnly(ThrowingMoveOnly const&) = delete;
+    ThrowingMoveOnly& operator=(ThrowingMoveOnly const&) = delete;
+
+    ThrowingMoveOnly(ThrowingMoveOnly&& o) {
+        assert(o.state == kAlive);
+        tick();
+        state = kAlive;
+        value = o.value;
+        o.value = -1;
+        ++alive;
+    }
+
+    ~ThrowingMoveOnly() {
+        assert(state == kAlive);
+        state = kDead;
+        --alive;
+        assert(alive >= 0);
+    }
+};
+
+void test_reserve_pop_clear() {
+    {
+        sal::vector<std::string> v;
+        v.reserve(0);
+        assert(v.empty() && v.capacity() == 0);
+
+        v.reserve(8);
+        assert(v.empty() && v.capacity() == 8);
+
+        v.push_back(make_str(0));
+        v.push_back(make_str(1));
+        std::string const* p0 = &v[0];
+
+        // reserve with <= capacity must not shrink or reallocate.
+        v.reserve(1);
+        v.reserve(8);
+        assert(v.capacity() == 8);
+        assert(&v[0] == p0);
+        assert(v[0] == make_str(0) && v[1] == make_str(1));
+
+        v.reserve(32);
+        assert(v.capacity() == 32);
+        assert(v.size() == 2);
+        assert(v[0] == make_str(0) && v[1] == make_str(1));
+    }
+
+    {
+        Tracked::reset();
+        sal::vector<Tracked> v;
+        v.clear();
+        assert(v.empty() && v.capacity() == 0);
+
+        v.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            Tracked t;
+            t.value = i;
+            v.push_back(t);
+        }
+        assert(Tracked::alive == 4);
+        std::size_t cap = v.capacity();
+
+        v.pop_back();
+        assert(v.size() == 3 && v.capacity() == cap);
+        assert(Tracked::alive == 3);
+
+        v.clear();
+        assert(v.empty() && v.capacity() == cap);
+        assert(Tracked::alive == 0);
+
+        v.clear();
+        assert(v.empty() && v.capacity() == cap);
+
+        {
+            Tracked t;
+            t.value = 77;
+            v.push_back(t);
+        }
+        assert(v.size() == 1 && v[0].value == 77 && Tracked::alive == 1);
+    }
+    assert(Tracked::alive == 0);
+}
+
+void test_push_back_special_types() {
+    // Non-default-constructible + braced init
+    {
+        assert(NoDefault::alive == 0);
+        sal::vector<NoDefault> v;
+        for (int i = 0; i < 20; ++i) {
+            v.push_back(NoDefault(i * 3));
+        }
+        assert(v.size() == 20 && NoDefault::alive == 20);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i * 3));
+        }
+        v.pop_back();
+        assert(v.size() == 19 && NoDefault::alive == 19);
+        v.clear();
+        assert(v.empty() && NoDefault::alive == 0);
+
+        sal::vector<Pair> pairs;
+        pairs.push_back({1, 2});
+        pairs.push_back({3, 4});
+        assert(pairs.size() == 2 && pairs[0].a == 1 && pairs[1].b == 4);
+    }
+    assert(NoDefault::alive == 0);
+
+    // Move-only types (custom + std::unique_ptr)
+    {
+        assert(MoveOnly::alive == 0);
+        sal::vector<MoveOnly> v;
+        for (int i = 0; i < 20; ++i) {
+            v.push_back(MoveOnly(i));
+        }
+        assert(v.size() == 20 && MoveOnly::alive == 20);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i));
+        }
+
+        sal::vector<MoveOnly> moved(std::move(v));
+        assert(v.empty() && moved.size() == 20 && MoveOnly::alive == 20);
+
+        sal::vector<std::unique_ptr<int>> ptrs;
+        for (int i = 0; i < 10; ++i) {
+            ptrs.push_back(std::make_unique<int>(i + 10));
+        }
+        for (std::size_t i = 0; i < ptrs.size(); ++i) {
+            assert(*ptrs[i] == static_cast<int>(i + 10));
+        }
+    }
+    assert(MoveOnly::alive == 0);
+
+    // Copy-only type (deleted move constructor)
+    {
+        assert(CopyOnly::alive == 0);
+        sal::vector<CopyOnly> v;
+        for (int i = 0; i < 16; ++i) {
+            CopyOnly item(i);
+            v.push_back(item);
+        }
+        assert(v.size() == 16 && CopyOnly::alive == 16);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i));
+        }
+    }
+    assert(CopyOnly::alive == 0);
+
+    // Exact copy/move counts (no extra pass-by-value moves)
+    {
+        sal::vector<Counted> v;
+        v.reserve(4);
+        Counted lval(1);
+        Counted rval(2);
+
+        Counted::reset();
+        v.push_back(lval);
+        assert(Counted::copies == 1 && Counted::moves == 0);
+
+        Counted::reset();
+        v.push_back(std::move(rval));
+        assert(Counted::copies == 0 && Counted::moves == 1);
+
+        // Reallocation of noexcept-movable type must move, not copy.
+        Counted::reset();
+        v.reserve(16);
+        assert(Counted::copies == 0 && Counted::moves == 2);
+    }
+}
+
+void test_push_back_aliasing() {
+    {
+        sal::vector<std::string> v;
+        std::string const expected = make_str(42);
+        v.push_back(expected);
+        for (int i = 0; i < 32; ++i) {
+            v.push_back(v[0]);
+        }
+        assert(v.size() == 33);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i] == expected);
+        }
+    }
+
+    {
+        sal::vector<std::string> v;
+        v.reserve(2);
+        v.push_back(make_str(7));
+        v.push_back(make_str(8));
+        assert(v.size() == v.capacity());
+
+        v.push_back(std::move(v[0]));
+        assert(v.size() == 3);
+        assert(v[1] == make_str(8));
+        assert(v[2] == make_str(7));
+    }
+}
+
+void test_growth_exception_safety() {
+    // 1. Copyable type with non-noexcept move must copy during relocation,
+    //    preserving strong exception safety on throw in both reserve & push_back.
+    {
+        ThrowingMove::reset();
+        assert(ThrowingMove::alive == 0);
+
+        sal::vector<ThrowingMove> v;
+        v.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            v.push_back(ThrowingMove(i + 10));
+        }
+        assert(v.size() == 4 && v.capacity() == 4 && ThrowingMove::alive == 4);
+
+        // reserve throws on 3rd copied element
+        ThrowingMove::reset();
+        ThrowingMove::throw_after = 2;
+        bool threw = false;
+        try {
+            v.reserve(16);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(ThrowingMove::moves == 0);
+        assert(v.size() == 4 && v.capacity() == 4 && ThrowingMove::alive == 4);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i + 10));
+        }
+
+        // push_back at capacity: new element itself throws BEFORE relocation
+        ThrowingMove extra(99);
+        ThrowingMove::reset();
+        ThrowingMove::throw_after = 0;
+        threw = false;
+        try {
+            v.push_back(extra);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(v.size() == 4 && v.capacity() == 4 && ThrowingMove::alive == 5);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i + 10));
+        }
+
+        // push_back at capacity: new element succeeds, relocation throws at index 2
+        ThrowingMove::reset();
+        ThrowingMove::throw_after = 3; // 0: new elem, 1: i=0, 2: i=1, 3: throws at i=2
+        threw = false;
+        try {
+            v.push_back(extra);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(ThrowingMove::moves == 0);
+        assert(v.size() == 4 && v.capacity() == 4 && ThrowingMove::alive == 5);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i + 10));
+        }
+
+        // push_back with spare capacity throws
+        ThrowingMove::reset();
+        v.reserve(8);
+        assert(ThrowingMove::moves == 0);
+        ThrowingMove::throw_after = 0;
+        threw = false;
+        try {
+            v.push_back(extra);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(v.size() == 4 && ThrowingMove::alive == 5);
+    }
+    assert(ThrowingMove::alive == 0);
+
+    // 2. Move-only type with throwing move: basic guarantee (no leaks, valid dtor).
+    {
+        ThrowingMoveOnly::throw_after = -1;
+        assert(ThrowingMoveOnly::alive == 0);
+
+        sal::vector<ThrowingMoveOnly> v;
+        v.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            v.push_back(ThrowingMoveOnly(i));
+        }
+        assert(ThrowingMoveOnly::alive == 4);
+
+        ThrowingMoveOnly::throw_after = 2;
+        bool threw = false;
+        try {
+            v.reserve(8);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(v.size() == 4 && v.capacity() == 4);
+        assert(ThrowingMoveOnly::alive == 4);
+    }
+    assert(ThrowingMoveOnly::alive == 0);
+    ThrowingMoveOnly::throw_after = -1;
+}
+
 } // namespace
 
 int main() {
@@ -387,6 +824,10 @@ int main() {
     test_move_and_swap();
     test_lifetime();
     test_exception_safety();
+    test_reserve_pop_clear();
+    test_push_back_special_types();
+    test_push_back_aliasing();
+    test_growth_exception_safety();
 
     std::cout << "ok\n";
     return 0;

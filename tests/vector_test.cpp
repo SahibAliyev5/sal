@@ -1,9 +1,11 @@
 #include "vector.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -815,6 +817,126 @@ void test_growth_exception_safety() {
     ThrowingMoveOnly::throw_after = -1;
 }
 
+void test_accessors_and_iterators() {
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int>&>().at(0)), int&>);
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int> const&>().at(0)), int const&>);
+    static_assert(!noexcept(std::declval<sal::vector<int>&>().at(0)));
+    static_assert(!noexcept(std::declval<sal::vector<int> const&>().at(0)));
+
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int>&>().front()), int&>);
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int> const&>().front()), int const&>);
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int>&>().back()), int&>);
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int> const&>().back()), int const&>);
+
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int>&>().data()), int*>);
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int> const&>().data()), int const*>);
+    static_assert(noexcept(std::declval<sal::vector<int>&>().data()));
+    static_assert(noexcept(std::declval<sal::vector<int> const&>().data()));
+
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int>&>().begin()), int*>);
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int> const&>().begin()), int const*>);
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int>&>().end()), int*>);
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int> const&>().end()), int const*>);
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int>&>().cbegin()), int const*>);
+    static_assert(std::is_same_v<decltype(std::declval<sal::vector<int>&>().cend()), int const*>);
+    static_assert(noexcept(std::declval<sal::vector<int>&>().begin()));
+    static_assert(noexcept(std::declval<sal::vector<int>&>().end()));
+    static_assert(noexcept(std::declval<sal::vector<int>&>().cbegin()));
+    static_assert(noexcept(std::declval<sal::vector<int>&>().cend()));
+
+    // Empty vector accessors & iterators
+    {
+        sal::vector<int> v;
+        sal::vector<int> const& cv = v;
+        assert(v.data() == nullptr && cv.data() == nullptr);
+        assert(v.begin() == v.end());
+        assert(cv.begin() == cv.end());
+        assert(v.cbegin() == v.cend());
+
+        int count = 0;
+        for (int x : v) {
+            (void)x;
+            ++count;
+        }
+        assert(count == 0);
+
+        bool threw = false;
+        try { (void)v.at(0); } catch (std::out_of_range const&) { threw = true; }
+        assert(threw);
+
+        threw = false;
+        try { (void)cv.at(0); } catch (std::out_of_range const&) { threw = true; }
+        assert(threw);
+    }
+
+    // at(), front(), back(), data()
+    {
+        sal::vector<std::string> v;
+        v.push_back(make_str(0));
+        assert(&v.front() == &v.back());
+        assert(&v.front() == v.data());
+
+        v.push_back(make_str(1));
+        v.push_back(make_str(2));
+
+        v.at(1) = make_str(10);
+        v.front() = make_str(20);
+        v.back() = make_str(30);
+
+        sal::vector<std::string> const& cv = v;
+        assert(cv.front() == make_str(20));
+        assert(cv.at(1) == make_str(10));
+        assert(cv.back() == make_str(30));
+        for (std::size_t i = 0; i < cv.size(); ++i) {
+            assert(cv.data() + i == &cv[i]);
+        }
+
+        for (std::size_t bad : {std::size_t{3}, std::size_t{100}, static_cast<std::size_t>(-1)}) {
+            bool threw = false;
+            try { (void)v.at(bad); } catch (std::out_of_range const&) { threw = true; }
+            assert(threw);
+
+            threw = false;
+            try { (void)cv.at(bad); } catch (std::out_of_range const&) { threw = true; }
+            assert(threw);
+        }
+
+        v.pop_back();
+        bool threw = false;
+        try { (void)v.at(2); } catch (std::out_of_range const&) { threw = true; }
+        assert(threw);
+    }
+
+    // Range-for and STL algorithms
+    {
+        sal::vector<int> v;
+        for (int x : {5, 1, 4, 2, 3}) {
+            v.push_back(x);
+        }
+        sal::vector<int> const& cv = v;
+
+        assert(v.end() - v.begin() == 5);
+        assert(v.cbegin() == cv.begin() && v.cend() == cv.end());
+
+        std::sort(v.begin(), v.end());
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i] == static_cast<int>(i + 1));
+        }
+
+        for (int& x : v) {
+            x *= 2;
+        }
+        assert(std::accumulate(v.cbegin(), v.cend(), 0) == 30);
+
+        std::reverse(v.begin(), v.end());
+        int expected = 10;
+        for (int const& x : cv) {
+            assert(x == expected);
+            expected -= 2;
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -828,6 +950,7 @@ int main() {
     test_push_back_special_types();
     test_push_back_aliasing();
     test_growth_exception_safety();
+    test_accessors_and_iterators();
 
     std::cout << "ok\n";
     return 0;

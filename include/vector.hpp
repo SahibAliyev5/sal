@@ -4,6 +4,7 @@
 #include <new>
 #include <utility>
 #include <cassert>
+#include <stdexcept>
 
 namespace sal{
 
@@ -152,6 +153,67 @@ public:
             data_[size_].~T();
         }
     }
+
+    T const& at(std::size_t index) const {
+        if(index >= size_){
+            throw std::out_of_range("sal::vector::at: index out of range");
+        }
+        return data_[index];
+    }
+
+    T& at(std::size_t index) {
+        if(index >= size_){
+            throw std::out_of_range("sal::vector::at: index out of range");
+        }
+        return data_[index];
+    }
+    T const& front() const {
+        assert(!empty());
+        return data_[0];
+    }
+    T& front() {
+        assert(!empty());
+        return data_[0];
+    }
+
+    T const& back() const {
+        assert(!empty());
+        return data_[size_ - 1];
+    }
+    T& back() {
+        assert(!empty());
+        return data_[size_ - 1];
+    }
+    
+    T const* data() const noexcept{
+        return data_;
+    }
+    T* data() noexcept {
+        return data_;
+    }
+
+    T const* begin() const noexcept {
+        return data_;
+    }
+    T* begin() noexcept {
+        return data_;
+    }
+
+    T const* end() const noexcept {
+        return data_ + size_;
+    }
+    T* end() noexcept {
+        return data_ + size_;
+    }
+
+    T const* cbegin() const noexcept {
+        return data_;
+    }
+    T const* cend() const noexcept {
+        return data_ + size_;
+    }
+
+
 
 private:
     T* data_ = nullptr;

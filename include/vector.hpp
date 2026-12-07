@@ -5,6 +5,7 @@
 #include <utility>
 #include <cassert>
 #include <stdexcept>
+#include <cstdint>
 
 namespace sal{
 
@@ -213,6 +214,12 @@ public:
         return data_ + size_;
     }
 
+    void resize(std::size_t new_size){
+        resize_imp(new_size);
+    }
+    void resize(std::size_t new_size, T const& element){
+        resize_imp(new_size, element);
+    }
 
 
 private:
@@ -268,6 +275,78 @@ private:
             new (data_ + size_) T(std::forward<U>(element));
         }
         ++size_;
+    }
+
+    template<typename... Args>
+    void resize_imp(std::size_t new_size, Args const&... args){
+        if(new_size < size_){
+            while(size_ > new_size) {
+                --size_;
+                data_[size_].~T();
+            }
+            return;
+        }
+
+        // Calculate the needed capacity
+        std::size_t new_capacity = capacity_;
+        if(new_size > 0 && new_capacity == 0){
+            new_capacity = 1;
+        }
+        while (new_capacity < new_size && new_capacity <= (SIZE_MAX >> 1)) {
+            new_capacity = new_capacity * 2;
+        }
+        if(new_capacity < new_size) {
+            new_capacity = new_size;
+        }
+
+        bool cap_increase_needed = (new_capacity > capacity_);
+        if(!cap_increase_needed){
+            std::size_t prev_size = size_;
+            try {
+                while(size_ < new_size){
+                    new (data_ + size_) T(args...);
+                    ++size_;
+                }
+            }
+            catch(...){
+                while(size_ > prev_size){
+                    --size_;
+                    data_[size_].~T();
+                }
+                throw;
+            }
+            return;
+        }
+        
+        std::size_t index =  new_size;
+        T* new_data = static_cast<T*>(::operator new(new_capacity * sizeof(T)));
+        try {
+            while(index > size_){
+                --index;
+                new (new_data + index) T(args...);
+            }
+            while(index){
+                --index;
+                new (new_data + index) T(std::move_if_noexcept(data_[index]));
+            }
+        }
+        catch(...){
+            while(index + 1 < new_size){
+                ++index;
+                new_data[index].~T();
+            }
+            ::operator delete(new_data);
+            throw;
+        }
+        
+        while(size_){
+            --size_;
+            data_[size_].~T();
+        }
+        ::operator delete(data_);
+        data_ = new_data;
+        size_ = new_size;
+        capacity_ = new_capacity;
     }
 };
 

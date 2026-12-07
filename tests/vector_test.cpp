@@ -937,6 +937,316 @@ void test_accessors_and_iterators() {
     }
 }
 
+struct NothrowMoveThrowingDefault {
+    static constexpr unsigned kAlive = 0x456789ABu;
+    static constexpr unsigned kDead  = 0xDEADDEADu;
+
+    static inline int alive = 0;
+    static inline int throw_after = -1;
+
+    unsigned state = kAlive;
+    int value = 0;
+
+    static void tick() {
+        if (throw_after == 0) {
+            throw_after = -1;
+            throw std::runtime_error("NothrowMoveThrowingDefault");
+        }
+        if (throw_after > 0) {
+            --throw_after;
+        }
+    }
+
+    NothrowMoveThrowingDefault() {
+        tick();
+        state = kAlive;
+        value = 0;
+        ++alive;
+    }
+
+    explicit NothrowMoveThrowingDefault(int v) : value(v) { ++alive; }
+
+    NothrowMoveThrowingDefault(NothrowMoveThrowingDefault const& o) {
+        assert(o.state == kAlive);
+        tick();
+        state = kAlive;
+        value = o.value;
+        ++alive;
+    }
+
+    NothrowMoveThrowingDefault(NothrowMoveThrowingDefault&& o) noexcept
+        : state(kAlive), value(o.value) {
+        assert(o.state == kAlive);
+        o.value = -1;
+        ++alive;
+    }
+
+    ~NothrowMoveThrowingDefault() {
+        assert(state == kAlive);
+        state = kDead;
+        --alive;
+        assert(alive >= 0);
+    }
+};
+
+void test_resize() {
+    // Empty, value-initialization, shrink, in-place grow, realloc grow
+    {
+        sal::vector<int> v;
+        v.resize(0);
+        assert(v.empty() && v.capacity() == 0 && v.data() == nullptr);
+
+        v.resize(5);
+        assert(v.size() == 5 && v.capacity() >= 5);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i] == 0);
+            v[i] = static_cast<int>(i + 1);
+        }
+
+        int const* p = v.data();
+        std::size_t cap = v.capacity();
+
+        // Same size is a no-op
+        v.resize(5);
+        assert(v.size() == 5 && v.capacity() == cap && v.data() == p);
+
+        // Shrink preserves capacity and pointer
+        v.resize(2);
+        assert(v.size() == 2 && v.capacity() == cap && v.data() == p);
+        assert(v[0] == 1 && v[1] == 2);
+
+        // Grow within existing capacity must not reallocate
+        v.resize(4);
+        assert(v.size() == 4 && v.capacity() == cap && v.data() == p);
+        assert(v[0] == 1 && v[1] == 2 && v[2] == 0 && v[3] == 0);
+
+        // Grow past capacity
+        v.resize(20);
+        assert(v.size() == 20 && v.capacity() >= 20);
+        assert(v[0] == 1 && v[1] == 2);
+        for (std::size_t i = 2; i < v.size(); ++i) {
+            assert(v[i] == 0);
+        }
+
+        v.resize(0);
+        assert(v.empty() && v.capacity() >= 20);
+    }
+
+    // Immediate destruction on shrink
+    {
+        Tracked::reset();
+        sal::vector<Tracked> v(6);
+        assert(Tracked::alive == 6);
+        std::size_t cap = v.capacity();
+
+        v.resize(2);
+        assert(v.size() == 2 && v.capacity() == cap && Tracked::alive == 2);
+
+        v.resize(5);
+        assert(v.size() == 5 && Tracked::alive == 5);
+    }
+    assert(Tracked::alive == 0);
+
+    // Move-only default-constructible type with resize(n)
+    {
+        sal::vector<std::unique_ptr<int>> v;
+        v.push_back(std::make_unique<int>(7));
+        v.resize(5);
+        assert(v.size() == 5 && *v[0] == 7);
+        for (std::size_t i = 1; i < v.size(); ++i) {
+            assert(v[i] == nullptr);
+        }
+        v.resize(1);
+        assert(v.size() == 1 && *v[0] == 7);
+    }
+
+    // Non-default-constructible type with resize(n, value)
+    {
+        assert(NoDefault::alive == 0);
+        sal::vector<NoDefault> v;
+        NoDefault fill(42);
+        v.resize(0, fill);
+        assert(v.empty() && v.capacity() == 0);
+
+        v.resize(4, fill);
+        assert(v.size() == 4 && NoDefault::alive == 5);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == 42);
+        }
+
+        v.resize(2, fill);
+        assert(v.size() == 2 && NoDefault::alive == 3);
+
+        NoDefault fill2(99);
+        v.resize(4, fill2);
+        assert(v.size() == 4 && v[0].value == 42 && v[1].value == 42 && v[2].value == 99 && v[3].value == 99);
+
+        v.resize(10, fill2);
+        assert(v.size() == 10 && NoDefault::alive == 12);
+        assert(v[0].value == 42 && v[9].value == 99);
+    }
+    assert(NoDefault::alive == 0);
+
+    // Self-aliasing: v.resize(n, v[0]) across reallocation, in-place grow, and shrink
+    {
+        sal::vector<std::string> v;
+        std::string const s0 = make_str(11);
+        v.push_back(s0);
+        assert(v.size() == v.capacity());
+
+        // Reallocation grow with alias into old buffer
+        v.resize(10, v[0]);
+        assert(v.size() == 10);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i] == s0);
+        }
+
+        // Shrink with alias to destroyed tail element
+        v.resize(3, v[9]);
+        assert(v.size() == 3);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i] == s0);
+        }
+
+        // In-place grow with alias
+        std::string const* p = v.data();
+        v.resize(6, v[1]);
+        assert(v.size() == 6 && v.data() == p);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i] == s0);
+        }
+    }
+}
+
+void test_resize_exception_safety() {
+    // 1. Nothrow-movable type whose T() throws: original elements must NOT be moved-from,
+    //    and data()/capacity()/size() must remain unchanged.
+    {
+        NothrowMoveThrowingDefault::throw_after = -1;
+        assert(NothrowMoveThrowingDefault::alive == 0);
+
+        sal::vector<NothrowMoveThrowingDefault> v;
+        v.reserve(3);
+        for (int i = 0; i < 3; ++i) {
+            v.push_back(NothrowMoveThrowingDefault(i + 10));
+        }
+        assert(v.size() == 3 && v.capacity() == 3);
+        NothrowMoveThrowingDefault const* p = v.data();
+
+        // Throw on very first T() during reallocation grow
+        NothrowMoveThrowingDefault::throw_after = 0;
+        bool threw = false;
+        try {
+            v.resize(8);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(v.size() == 3 && v.capacity() == 3 && v.data() == p);
+        assert(NothrowMoveThrowingDefault::alive == 3);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i + 10));
+        }
+
+        // Throw on 3rd T() during reallocation grow
+        NothrowMoveThrowingDefault::throw_after = 2;
+        threw = false;
+        try {
+            v.resize(8);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(v.size() == 3 && v.capacity() == 3 && v.data() == p);
+        assert(NothrowMoveThrowingDefault::alive == 3);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i + 10));
+        }
+
+        // Throw during in-place grow (within capacity)
+        v.reserve(8);
+        p = v.data();
+        NothrowMoveThrowingDefault::throw_after = 2;
+        threw = false;
+        try {
+            v.resize(7);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(v.size() == 3 && v.capacity() == 8 && v.data() == p);
+        assert(NothrowMoveThrowingDefault::alive == 3);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i + 10));
+        }
+    }
+    assert(NothrowMoveThrowingDefault::alive == 0);
+    NothrowMoveThrowingDefault::throw_after = -1;
+
+    // 2. resize(n, value) throwing during fill copies AND during relocation (ThrowingMove)
+    {
+        ThrowingMove::reset();
+        assert(ThrowingMove::alive == 0);
+
+        sal::vector<ThrowingMove> v;
+        v.reserve(3);
+        for (int i = 0; i < 3; ++i) {
+            v.push_back(ThrowingMove(i + 20));
+        }
+        ThrowingMove fill(77);
+        ThrowingMove const* p = v.data();
+
+        // Throw on 1st fill copy (reallocation path)
+        ThrowingMove::reset();
+        ThrowingMove::throw_after = 0;
+        bool threw = false;
+        try {
+            v.resize(7, fill);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(v.size() == 3 && v.capacity() == 3 && v.data() == p);
+        assert(ThrowingMove::alive == 4);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i + 20));
+        }
+
+        // All 4 fill copies succeed, relocation throws on 2nd copied old element
+        ThrowingMove::reset();
+        ThrowingMove::throw_after = 5; // 4 fill copies (0..3), 1st reloc (4), throws on 2nd reloc (5)
+        threw = false;
+        try {
+            v.resize(7, fill);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(ThrowingMove::moves == 0);
+        assert(v.size() == 3 && v.capacity() == 3 && v.data() == p);
+        assert(ThrowingMove::alive == 4);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            assert(v[i].value == static_cast<int>(i + 20));
+        }
+
+        // Grow from empty (size == 0, new_size == 1) throwing immediately
+        sal::vector<ThrowingMove> empty;
+        ThrowingMove::reset();
+        ThrowingMove::throw_after = 0;
+        threw = false;
+        try {
+            empty.resize(1, fill);
+        } catch (std::runtime_error const&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(empty.empty() && empty.capacity() == 0 && empty.data() == nullptr);
+        assert(ThrowingMove::alive == 4);
+    }
+    assert(ThrowingMove::alive == 0);
+    ThrowingMove::reset();
+}
+
 } // namespace
 
 int main() {
@@ -951,6 +1261,8 @@ int main() {
     test_push_back_aliasing();
     test_growth_exception_safety();
     test_accessors_and_iterators();
+    test_resize();
+    test_resize_exception_safety();
 
     std::cout << "ok\n";
     return 0;
